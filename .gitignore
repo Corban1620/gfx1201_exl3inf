@@ -1,0 +1,24 @@
+# Build artifacts and binaries (source snapshots only)
+*.so
+*.so.*
+*.o
+*.a
+build/
+build-*/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Environments, models, logs
+.venv/
+tabby-venv/
+models/
+*.gguf
+*.safetensors
+logs/
+pip-cache/
+pip-tmp/
+
+# Secrets — never commit
+.env
+*secret*

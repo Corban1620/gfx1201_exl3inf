@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Portable EXL3 server entry point. No machine-specific model paths or presets."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+import strata_experts as experts
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _default_engine_bin() -> str:
+    env = os.environ.get("STRATA_EXL3_ENGINE")
+    if env:
+        return env
+    for rel in ("build-hip-exl3/strata", "build-qwen-exl3-hip/strata", "build/strata"):
+        cand = ROOT / rel
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return str(ROOT / "build-hip-exl3/strata")
+
+
+def _default_rocm_lib_dirs() -> list[str]:
+    explicit = os.environ.get("STRATA_ROCM_LIB")
+    if explicit:
+        return [d for d in explicit.split(":") if d and os.path.isdir(d)]
+    out = []
+    for d in ("/opt/rocm/lib", "/opt/rocm/lib/llvm/lib"):
+        if os.path.isdir(d):
+            out.append(d)
+    return out
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--family", choices=("qwen", "mimo"), default="qwen")
+    p.add_argument("--model-dir", default=os.environ.get("STRATA_EXL3_MODEL"),
+                   help="local EXL3 directory (or STRATA_EXL3_MODEL)")
+    p.add_argument("--tokenizer", default=os.environ.get("STRATA_EXL3_TOKENIZER"),
+                   help="converted tokenizer directory; otherwise detected in the model")
+    p.add_argument("--engine-bin", default=_default_engine_bin())
+    p.add_argument("--engine-log", type=Path, help="append engine diagnostics to this file")
+    p.add_argument("--gpu", default=os.environ.get("STRATA_EXL3_GPUS"),
+                   help="physical GPU list, default 0 (0,1 when a peer is requested)")
+    p.add_argument("--peer-device", type=int, default=os.environ.get("STRATA_EXL3_PEER_DEVICE"),
+                   help="peer index within the visible --gpu list; usually 1")
+    p.add_argument("--peer-p2p", choices=("off", "auto", "on"), default=None,
+                   help="PCIe BAR1 peer-to-peer decode mode (default: engine auto probe)")
+    p.add_argument("--enable-p2p", dest="peer_p2p", action="store_const", const="auto",
+                   help="alias for --peer-p2p auto")
+    p.add_argument("--resident", choices=("all", "peer", "0"),
+                   default=os.environ.get("STRATA_EXL3_RESIDENT", "all"))
+    p.add_argument("--cpu", choices=("auto", "on", "off"), default="auto",
+                   help="auto: on for one-GPU Qwen and for MiMo; off for peer Qwen")
+    p.add_argument("--cpu-threads", type=int, help="CPU expert workers (default at most 8)")
+    p.add_argument("--aux-cpus", default=os.environ.get("STRATA_AUX_CPUS"),
+                   help="auxiliary thread affinity: list, auto, or off; default unpinned")
+    p.add_argument("--expert-cache", default=os.environ.get("STRATA_EXL3_EXPERT_CACHE", "auto"))
+    p.add_argument("--expert-ram-cache", default=os.environ.get("STRATA_EXL3_EXPERT_RAM_CACHE"),
+                   help="EXL3: MiB of recently missed experts kept in host RAM (partial weight offload)")
+    p.add_argument("--peer-slots", type=int, default=None,
+                   help="Qwen peer cap; default fills the engine's free-VRAM budget")
+    p.add_argument("--max-context", type=int, help="default: Qwen 65536, MiMo 16384")
+    p.add_argument("--qsa-indexer", type=int, default=None,
+                   help="Qwen QSA sparse-attention selection budget in cells/query (default: 2048; e.g. 4096)")
+    p.add_argument("--prefill", type=int, help="default: Qwen 8192, MiMo 512")
+    p.add_argument("--qwen-16k-peer", action="store_true",
+                   help="native 4.05 bpw on 2×7900 XTX: 16384-token prefill, 7200 peer slots, prompt loan")
+    p.add_argument("--expert-vram", type=float, help="MiMo: primary expert budget, GiB")
+    p.add_argument("--reserve", type=int, default=2048, help="primary VRAM reserve, MiB")
+    p.add_argument("--peer-reserve", type=int, default=4096, help="peer VRAM reserve, MiB")
+    p.add_argument("--expert-profile", help="optional measured expert placement profile")
+    p.add_argument("--no-expert-profile", action="store_true")
+    p.add_argument("--ple-file", default=os.environ.get("STRATA_EXL3_PLE_FILE"))
+    p.add_argument("--ple-io", choices=("direct", "mmap", "ram"),
+                   default=os.environ.get("STRATA_EXL3_PLE_IO", "direct"),
+                   help="Qwen n-gram table I/O mode (default: direct; mmap uses OS page cache)")
+    p.add_argument("--mtp-dir", default=os.environ.get("STRATA_EXL3_MTP_DIR"))
+    p.add_argument("--draft", choices=("mtp", "dflash2"), default="mtp",
+                   help="drafter for the Qwen target: mtp (needs --mtp-dir; the default) or dflash2 "
+                        "(the compressed-EXL3 DFlash2 drafter, needs --dflash2-dir; the MTP layer is "
+                        "then NOT loaded, even when --mtp-dir is also given - docs/EXL3.md)")
+    p.add_argument("--dflash2-dir", default=os.environ.get("STRATA_EXL3_DFLASH2_DIR"),
+                   help="the DFlash2 drafter's model directory (config.json + model.safetensors)")
+    p.add_argument("--spec", type=int, default=4)
+    p.add_argument("--spec-min-p", type=float, default=0.5)
+    p.add_argument("--drafter", help="MiMo DFlash directory (optional)")
+    p.add_argument("--experts", default=os.environ.get("STRATA_EXPERTS") or None,
+                   help="(deprecated) legacy .strata-experts.json disk pack; prefer default in-RAM Band-8")
+    p.add_argument("--repack-in-memory", dest="repack_in_memory", action="store_true", default=None,
+                   help="permute routed experts into Band-8 in RAM at startup (auto on 1-GPU Qwen with AVX-512BW)")
+    p.add_argument("--no-repack-in-memory", dest="repack_in_memory", action="store_false",
+                   help="keep native tile layout in RAM instead of permuting into Band-8 at startup")
+    p.add_argument("--port", type=int, default=8085)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--model-name", help="override the model ID advertised by the API")
+    p.add_argument("--api-key", help="required when listening beyond localhost")
+    p.add_argument("--open", action="store_true", help="open the browser after loading")
+    p.add_argument("--dry-run", action="store_true", help="print the config; start nothing")
+    return p
+
+
+def validate_dflash2(a):
+    """The launcher's DFlash2 gate (also the tested contract): the Qwen family only (MiMo DFlash is a
+    different, unported drafter), a real drafter directory, 2 <= spec <= 8.  The Qwen expert-peer
+    tier (--peer-device, a SECOND GPU of expert rows) is supported: the drafter stays on the
+    primary with the shared embedding/head and the verify window."""
+    if a.family != "qwen":
+        raise experts.Refused(f"--draft dflash2 is the Qwen3.8-Flash-Next drafter; --family {a.family} "
+                              "keeps its own drafters (MiMo: --drafter)")
+    if not a.dflash2_dir:
+        raise experts.Refused("--draft dflash2 needs --dflash2-dir (the drafter's model directory)")
+    drafter = Path(a.dflash2_dir).expanduser()
+    if not (drafter / "config.json").is_file() or not (drafter / "model.safetensors").is_file():
+        raise experts.Refused(f"--dflash2-dir is not a DFlash2 drafter directory (needs config.json and "
+                              f"model.safetensors): {drafter}")
+    if not 2 <= a.spec <= 8:
+        raise experts.Refused("--spec must be 2..8 with --draft dflash2 (the verify window's rows)")
+
+
+def draft_args(a):
+    """The engine's DFlash2 arguments (also the tested contract): --draft dflash2, the model directory,
+    the window - and NOTHING else: no --mtp (the engine clears it anyway), no --spec-min-p (an MTP
+    mechanism the DFlash2 window does not use), no draft-vocabulary file (the whole head)."""
+    return ["--draft", "dflash2", "--draft-model", str(Path(a.dflash2_dir).expanduser()), "--spec", str(a.spec)]
+
+
+def make_config(a):
+    qwen_16k_peer = getattr(a, "qwen_16k_peer", False)
+    if qwen_16k_peer:
+        if (a.family != "qwen" or a.peer_device is None or a.experts or a.repack_in_memory
+                or os.environ.get("STRATA_QWEN_BAND8", "0") not in ("", "0")):
+            raise experts.Refused("--qwen-16k-peer requires native Qwen with --peer-device")
+        if a.prefill not in (None, 16384):
+            raise experts.Refused("--qwen-16k-peer requires --prefill 16384; omit the profile for other chunks")
+        a.prefill = 16384
+        if a.peer_slots is None:
+            a.peer_slots = 7200
+    a.max_context = a.max_context or (16384 if a.family == "mimo" else 65536)
+    a.prefill = a.prefill or (512 if a.family == "mimo" else 8192)
+    if a.draft == "dflash2":
+        validate_dflash2(a)   # refuses --family mimo up front: the MiMo branch below never sees it
+    if not a.model_dir:
+        raise experts.Refused("--model-dir (or STRATA_EXL3_MODEL) is required")
+    model = Path(a.model_dir).expanduser().resolve()
+    if not model.is_dir():
+        raise experts.Refused(f"model directory does not exist: {model}")
+    family, _ = experts.detect_family(str(model), experts.read_weight_map(str(model)))
+    want = ("mimo_v2",) if a.family == "mimo" else ("qwen4exp", "qwen4_moe")
+    if family not in want:
+        raise experts.Refused(f"--family {a.family} does not match this model ({family})")
+    if a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key:
+        raise experts.Refused("--api-key is required with a non-local --host")
+    if a.resident == "peer" and a.peer_device is None:
+        raise experts.Refused("--resident peer requires --peer-device")
+    if a.resident == "peer" and a.family == "qwen":
+        if a.experts or a.repack_in_memory or os.environ.get("STRATA_QWEN_BAND8", "0") not in ("", "0"):
+            raise experts.Refused("Qwen --resident peer requires native, unrepacked experts")
+        if os.environ.get("STRATA_EXL3_PEER_PREFILL", "1") == "0":
+            raise experts.Refused("Qwen --resident peer requires peer prefill")
+        if os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "0") not in ("", "0"):
+            raise experts.Refused("Qwen --resident peer cannot use STRATA_EXL3_CPU_HYBRID_PEER")
+    if min(a.max_context, a.prefill) < 1 or min(a.reserve, a.peer_reserve) < 0:
+        raise experts.Refused("context/prefill must be positive; VRAM reserves cannot be negative")
+    if a.cpu_threads is not None and a.cpu_threads < 1:
+        raise experts.Refused("--cpu-threads must be positive")
+    if a.peer_slots is not None and not 0 <= a.peer_slots <= 65535:
+        raise experts.Refused("--peer-slots must be 0..65535")
+    try:
+        gpus = [int(g) for g in (a.gpu or ("0,1" if a.peer_device is not None else "0")).split(",")]
+    except ValueError:
+        raise experts.Refused("--gpu must be a comma-separated list of device numbers")
+    if not gpus or len(set(gpus)) != len(gpus) or min(gpus) < 0:
+        raise experts.Refused("--gpu must list distinct, nonnegative device numbers")
+    if a.peer_device is not None and not 0 < a.peer_device < len(gpus):
+        raise experts.Refused("--peer-device must name a non-primary index in the visible --gpu list")
+    if a.peer_device is None and len(gpus) != 1:
+        raise experts.Refused("multiple GPUs need --peer-device; these launchers do not split layers")
+    if a.tokenizer:
+        tokenizer = Path(a.tokenizer).expanduser().resolve()
+    else:
+        tokenizer = next(
+            (t for t in (model / "tokenizer", model)
+             if (t / "vocab.json").is_file() and (
+                 (t / "token_type.json").is_file() or not (model / "tokenizer.json").is_file())),
+            None,
+        )
+        if tokenizer is None and (model / "tokenizer.json").is_file() and (model / "merges.txt").is_file():
+            if a.dry_run:
+                tokenizer = model / "tokenizer"
+            else:
+                print(f"[run-exl3] converting HuggingFace tokenizer -> {model / 'tokenizer'} ...", flush=True)
+                subprocess.run(
+                    [sys.executable, str(ROOT / "tools/exl3/tokenizer_to_pack.py"),
+                     "--hf", str(model), "--out", str(model)],
+                    check=True,
+                )
+                tokenizer = model / "tokenizer"
+    if tokenizer is None or (not a.dry_run and not (tokenizer / "vocab.json").is_file()):
+        raise experts.Refused("no pack-layout tokenizer found; run tools/exl3/tokenizer_to_pack.py "
+                              "--hf MODEL --out MODEL, then pass --tokenizer MODEL/tokenizer")
+    cpu_key = "STRATA_MIMO_CPU_TIER" if a.family == "mimo" else "STRATA_EXL3_CPU_TIER"
+    cpu = a.cpu == "on" or (a.cpu == "auto" and (a.family == "mimo" or a.peer_device is None))
+    if a.cpu == "auto" and cpu_key in os.environ:
+        cpu = os.environ[cpu_key] != "0"
+    # This ROCm stack faults inside the HIP runtime when HIP_VISIBLE_DEVICES="0" is set for the only card
+    # (reproduced by a standalone hipMalloc+hipMemcpy test).  The default single device is already card 0;
+    # only pin an explicit visibility mask when more than one GPU is requested.
+    env = {"STRATA_EXL3_RESIDENT": a.resident, cpu_key: "1" if cpu else "0"}
+    if gpus != [0]:
+        env["HIP_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
+    else:
+        env["STRATA_NO_HIP_VISIBLE"] = "1"
+    if os.environ.get("STRATA_EXL3_RESIDENT_HEADROOM_MIB"):
+        env["STRATA_EXL3_RESIDENT_HEADROOM_MIB"] = os.environ["STRATA_EXL3_RESIDENT_HEADROOM_MIB"]
+    workers = a.cpu_threads or int(os.environ.get(
+        "STRATA_MIMO_CPU_WORKERS" if a.family == "mimo" else "STRATA_EXL3_CPU_THREADS",
+        str(experts.cpu_worker_cap())))
+    if cpu:
+        env["STRATA_MIMO_CPU_WORKERS" if a.family == "mimo" else "STRATA_EXL3_CPU_THREADS"] = str(workers)
+    if a.aux_cpus is not None:
+        env["STRATA_AUX_CPUS"] = a.aux_cpus
+    args = ["--exl3", str(model)]
+    if a.family == "qwen":
+        if a.resident == "peer":
+            env["STRATA_EXL3_PEER_PREFILL_BORROW"] = "0"
+        elif qwen_16k_peer:
+            env["STRATA_EXL3_PEER_PREFILL_BORROW"] = os.environ.get("STRATA_EXL3_PEER_PREFILL_BORROW", "400")
+        ple = Path(a.ple_file).expanduser().resolve() if a.ple_file else next(
+            (model / n for n in ("ngram_embedding.safetensors", "gram_embedding.safetensors")
+             if (model / n).is_file()), None)
+        if ple is None or not ple.is_file():
+            raise experts.Refused("Qwen's n-gram table is missing; download the complete quant "
+                                  "or pass --ple-file")
+        args += ["--ple-exl3", str(ple), "--ple-io", a.ple_io, "--expert-cache", a.expert_cache,
+                 "--prefill", str(a.prefill), "--max-context", str(a.max_context), "--kv", "int8",
+                 "--spec", str(a.spec), "--vram-reserve-mib", str(a.reserve)]
+        if a.expert_ram_cache:
+            args += ["--expert-ram-cache", str(a.expert_ram_cache)]
+        if getattr(a, "qsa_indexer", None) is not None:
+            if a.qsa_indexer < 256 or a.qsa_indexer > 16384 or (a.qsa_indexer % 4) != 0:
+                raise experts.Refused("--qsa-indexer must be a multiple of 4 in 256..16384 (e.g. 2048 or 4096)")
+            args += ["--qsa-indexer", str(a.qsa_indexer)]
+        profile = Path(a.expert_profile).expanduser() if a.expert_profile else ROOT / "data/expert-profile.bin"
+        if not a.no_expert_profile and profile.is_file():
+            args += ["--expert-profile", str(profile)]
+        elif a.expert_profile and not a.no_expert_profile:
+            raise experts.Refused(f"expert profile not found: {profile}")
+        if cpu:
+            avx512bw = experts.probe_avx512bw() is True
+            for k, v in experts.QWEN_AUTO_CPU_FLAGS:
+                if k == cpu_key:
+                    continue
+                if not avx512bw and k in ("STRATA_EXL3_CPU_CACHE_MIB", "STRATA_EXL3_CPU_SWIZZLE"):
+                    continue
+                env[k] = os.environ.get(k, v)
+            if not avx512bw:
+                env["STRATA_EXL3_CPU_SWIZZLE"] = os.environ.get("STRATA_EXL3_CPU_SWIZZLE", "1")
+                env["STRATA_EXL3_CPU_CACHE_MIB"] = os.environ.get("STRATA_EXL3_CPU_CACHE_MIB", "2048")
+            if a.peer_device is not None and a.resident != "peer":
+                env["STRATA_EXL3_CPU_HYBRID_PEER"] = os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "1")
+        if a.draft == "dflash2":
+            # the compressed-EXL3 DFlash2 drafter (docs/EXL3.md): the MTP layer is NOT loaded - the
+            # engine clears an inherited --mtp itself, and no draft-vocabulary subset is read
+            validate_dflash2(a)
+            args += draft_args(a)
+        elif a.mtp_dir:
+            args += ["--mtp", str(Path(a.mtp_dir).expanduser()), "--spec", str(a.spec),
+                     "--spec-min-p", str(a.spec_min_p)]
+    else:
+        if getattr(a, "qsa_indexer", None) is not None:
+            raise experts.Refused("--qsa-indexer is only supported on --family qwen")
+        args += ["--dense-q8", "--max-context", str(a.max_context), "--prefill", str(a.prefill)]
+        if a.expert_vram is not None:
+            args += ["--expert-vram", str(a.expert_vram)]
+        if cpu:
+            args += ["--cpu-tier"]
+        if a.drafter:
+            args += ["--dflash", str(Path(a.drafter).expanduser())]
+        # MiMo remains a separate experimental path, not Qwen's default profile.
+        for k, v in experts.MIMO_AUTO_FLAGS:
+            env[k] = os.environ.get(k, v)
+        if cpu:
+            for k, v in experts.MIMO_AUTO_CPU_FLAGS:
+                env[k] = os.environ.get(k, v)
+        env["STRATA_MIMO_LOAD_MTP"] = "0"
+        env["STRATA_MIMO_DENSE_CACHE"] = "0"
+        env["STRATA_EXL3_VARIABLE_EXPERT_BITS"] = "1"
+        env["STRATA_MIMO_WINDOW_GPU_HITS"] = os.environ.get("STRATA_MIMO_WINDOW_GPU_HITS", "1")
+        env["STRATA_MIMO_WINDOW_DEVICE_MISSES"] = os.environ.get("STRATA_MIMO_WINDOW_DEVICE_MISSES", "1")
+        if a.peer_device is not None:
+            env["STRATA_MIMO_PEER_DEVICE_RESULTS"] = os.environ.get("STRATA_MIMO_PEER_DEVICE_RESULTS", "1")
+    if a.peer_device is not None:
+        args += ["--peer-device", str(a.peer_device)]
+        if getattr(a, "peer_p2p", None) is not None and a.family == "qwen":
+            args += ["--peer-p2p", a.peer_p2p]
+        if a.family == "qwen":
+            args += ["--peer-reserve-mib", str(a.peer_reserve)]
+            # The inherited engine's unset cap is only 256 experts. Let its
+            # existing byte-budget check fill the card instead of hard-coding
+            # 10200/7200 slots for the developer's cards and quantization.
+            args += ["--peer-slots", str(a.peer_slots if a.peer_slots is not None else 65535)]
+        else:
+            if a.peer_slots is not None:
+                raise experts.Refused("MiMo uses --expert-vram and STRATA_MIMO_PEER_RESERVE_MIB, not --peer-slots")
+            env["STRATA_MIMO_PEER_RESERVE_MIB"] = str(a.peer_reserve)
+    engine_log = getattr(a, "engine_log", None)
+    model_name = getattr(a, "model_name", None)
+    return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
+            "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
+            "lib_dirs": _default_rocm_lib_dirs(),
+            **({"model_name": model_name} if model_name else {}),
+            **({"log": str(engine_log.expanduser().resolve())} if engine_log else {}),
+            **({"arch": "mimo_v2"} if a.family == "mimo"
+               else ({"arch": "qwen4_moe"} if family == "qwen4_moe" else {})), "env": env, "args": args}
+
+
+def main(argv=None):
+    p = parser()
+    a, server_args = p.parse_known_args(argv)
+    try:
+        if not a.dry_run:
+            try:
+                import regex as _regex  # noqa: F401
+            except ModuleNotFoundError:
+                raise experts.Refused(
+                    f"Python interpreter ({sys.executable}) is missing 'regex'; create/activate .venv first:\n"
+                    "  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r tools/exl3/requirements.txt"
+                ) from None
+        cfg = make_config(a)
+        if not a.dry_run and not os.access(cfg["exe"], os.X_OK):
+            raise experts.Refused(f"engine missing: {cfg['exe']}; build the strata target first")
+        with tempfile.TemporaryDirectory(prefix="strata-exl3-config-") as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            extra = ["--host", a.host, "--port", str(a.port)]
+            if a.api_key:
+                extra += ["--api-key", a.api_key]
+            if a.open:
+                extra += ["--open"]
+            server_args = server_args[1:] if server_args[:1] == ["--"] else server_args
+            if any(x.split("=", 1)[0] in ("--host", "--port", "--api-key", "--config", "--engine")
+                   for x in server_args):
+                raise experts.Refused("pass host/port/key before '--'; server config/engine overrides are not accepted here")
+            extra += server_args
+            repack_mem = a.repack_in_memory
+            if repack_mem is None:
+                repack_mem = False
+                if (a.family == "qwen" and a.peer_device is None and not a.experts
+                        and cfg["env"].get("STRATA_EXL3_RESIDENT") == "all"
+                        and cfg["env"].get("STRATA_EXL3_CPU_TIER") == "1"
+                        and "STRATA_QWEN_BAND8" not in os.environ
+                        and "STRATA_EXL3_BAND8_CACHE" not in os.environ
+                        and experts.probe_gfx11() is True
+                        and experts.probe_avx512bw() is True):
+                    mdir = Path(a.model_dir).expanduser().resolve()
+                    wm = experts.read_weight_map(str(mdir))
+                    if wm and all((mdir / s).is_file() for s in set(wm.values())):
+                        repack_mem = True
+            return experts.cmd_launch(argparse.Namespace(
+                config=str(path), experts=a.experts, repack_in_memory=bool(repack_mem),
+                single_gpu=False, performance="baseline", server=None, python=sys.executable,
+                dry_run=a.dry_run, server_args=extra), ROOT)
+    except (experts.Refused, ValueError) as e:
+        p.error(str(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
