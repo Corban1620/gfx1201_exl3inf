@@ -1,5 +1,6 @@
 # gfx1201_exl3inf
 
+## Archived infavour of https://github.com/Corban1620/welq
 Qwen4-35B-A3B (EXL3) inference on AMD Radeon RX 9070 XT (RDNA4), tuned for
 **single-stream, temperature=1** decode at 256k–512k context. This repo is a
 snapshot of the working engine trees plus launch tooling, configs, and the
